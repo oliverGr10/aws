@@ -1,0 +1,177 @@
+{
+  "Comment": "Malla nocturna de ventas RetailCo: reemplaza la malla Control-M (JOB_01 -> JOB_02 -> JOB_03)",
+  "StartAt": "ValidaCarga",
+  "States": {
+    "ValidaCarga": {
+      "Comment": "JOB_01: llegaron archivos de ventas a raw?",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ValidaCargaArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "fecha_carga.$": "$.Payload.fecha_carga",
+        "archivos.$": "$.Payload.archivos",
+        "filas.$": "$.Payload.filas"
+      },
+      "ResultPath": "$.validacion",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "SinArchivos"
+          ],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "NotificaError"
+        }
+      ],
+      "Next": "TransformaVentasGlue"
+    },
+    "TransformaVentasGlue": {
+      "Comment": "JOB_02: Glue raw -> curated. '.sync' = espera a que el job termine",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::glue:startJobRun.sync",
+      "Parameters": {
+        "JobName": "${GlueJobName}"
+      },
+      "ResultSelector": {
+        "job_run_id.$": "$.Id",
+        "estado.$": "$.JobRunState",
+        "segundos.$": "$.ExecutionTime"
+      },
+      "ResultPath": "$.glue",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Glue.ConcurrentRunsExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "NotificaError"
+        }
+      ],
+      "Next": "Cuadre"
+    },
+    "Cuadre": {
+      "Comment": "JOB_03: lo extraido de Oracle == lo que hay en curated?",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CuadreArn}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "cuadra.$": "$.Payload.cuadra",
+        "filas_curated.$": "$.Payload.filas_curated",
+        "monto_curated.$": "$.Payload.monto_curated",
+        "detalle.$": "$.Payload.detalle"
+      },
+      "ResultPath": "$.cuadre",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.error",
+          "Next": "NotificaError"
+        }
+      ],
+      "Next": "CuadraOk"
+    },
+    "CuadraOk": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.cuadre.cuadra",
+          "BooleanEquals": true,
+          "Next": "NotificaOK"
+        }
+      ],
+      "Default": "NotificaDescuadre"
+    },
+    "NotificaOK": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "RetailCo - Malla de ventas OK",
+        "Message.$": "States.Format('Malla de ventas terminada OK.\n\nFecha de carga: {}\nArchivos recibidos: {} ({} filas)\nGlue: {} en {} s\nCuadre: {}', $.validacion.fecha_carga, $.validacion.archivos, $.validacion.filas, $.glue.estado, $.glue.segundos, $.cuadre.detalle)"
+      },
+      "End": true,
+      "ResultPath": null
+    },
+    "NotificaDescuadre": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "RetailCo - DESCUADRE en la malla de ventas",
+        "Message.$": "States.Format('El cuadre fallo: los datos en curated NO coinciden con lo extraido de Oracle.\n\n{}\n\nNo publicar reportes hasta revisar.', $.cuadre.detalle)"
+      },
+      "Next": "FallaDescuadre",
+      "ResultPath": null
+    },
+    "FallaDescuadre": {
+      "Type": "Fail",
+      "Error": "Descuadre",
+      "Cause": "Curated no coincide con el origen"
+    },
+    "NotificaError": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "RetailCo - ERROR en la malla de ventas",
+        "Message.$": "States.Format('La malla de ventas se detuvo por un error.\n\nError: {}\nCausa: {}', $.error.Error, $.error.Cause)"
+      },
+      "Next": "FallaTecnica",
+      "ResultPath": null
+    },
+    "FallaTecnica": {
+      "Type": "Fail",
+      "Error": "ErrorTecnico",
+      "Cause": "Ver el historial de la ejecucion y la alerta SNS"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+# El "data center" de RetailCo: Oracle Database Free corriendo en tu Mac.
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    container_name: retailco-oracle
+    ports:
+      - "1521:1521"
+    environment:
+      ORACLE_PASSWORD: Admin_Local_2026     # usuario SYSTEM (solo local)
+      APP_USER: retailco                    # esquema del DWH de RetailCo
+      APP_USER_PASSWORD: RetailCo_Local_2026
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  oracle-data:

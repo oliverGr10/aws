@@ -1,0 +1,41 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: RetailCo - presupuesto mensual con alertas por correo (protege los créditos de aprendizaje)
+
+Parameters:
+  EmailAlertas:
+    Type: String
+    Description: Correo que recibe las alertas de gasto
+  LimiteUSD:
+    Type: Number
+    Default: 1
+
+Resources:
+  PresupuestoMensual:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: retailco-presupuesto-mensual
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref LimiteUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        # Aviso cuando el gasto REAL pasa el 50% del límite
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref EmailAlertas
+        # Aviso cuando el gasto PRONOSTICADO del mes pasa el 100%
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref EmailAlertas

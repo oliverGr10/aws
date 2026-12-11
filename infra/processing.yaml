@@ -1,0 +1,212 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: RetailCo - Glue Job, Data Catalog (raw y curated) y workgroup de Athena
+
+Parameters:
+  GlueWorkers:
+    Type: Number
+    Default: 2
+    Description: Workers G.1X del job (2 es el mínimo; más workers no siempre es más rápido)
+
+Resources:
+  # ---------- IAM: el rol que asume Glue (mínimo privilegio sobre el bucket) ----------
+  GlueRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: retailco-glue-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: glue.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: datalake-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource: !Sub
+                  - arn:aws:s3:::${B}
+                  - B: !ImportValue retailco-datalake-bucket
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub
+                  - arn:aws:s3:::${B}/*
+                  - B: !ImportValue retailco-datalake-bucket
+
+  # ---------- Glue Job ----------
+  VentasJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: retailco-ventas-raw-a-curated
+      Description: Ventas raw CSV -> curated Parquet + resumen diario (reemplaza JOB_02 de la malla legacy)
+      Role: !GetAtt GlueRole.Arn
+      GlueVersion: "5.0"
+      WorkerType: G.1X
+      NumberOfWorkers: !Ref GlueWorkers
+      Timeout: 10            # minutos: corta cualquier ejecución descontrolada (costo)
+      MaxRetries: 0
+      ExecutionProperty: { MaxConcurrentRuns: 1 }
+      Command:
+        Name: glueetl
+        PythonVersion: "3"
+        ScriptLocation: !Sub
+          - s3://${B}/scripts/glue/ventas_raw_a_curated.py
+          - B: !ImportValue retailco-datalake-bucket
+      DefaultArguments:
+        --bucket: !ImportValue retailco-datalake-bucket
+        --job-bookmark-option: job-bookmark-enable
+        --TempDir: !Sub
+          - s3://${B}/tmp/glue/
+          - B: !ImportValue retailco-datalake-bucket
+        --enable-metrics: "false"
+
+  # ---------- Data Catalog ----------
+  RawDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: { Name: retailco_raw, Description: Capa raw (CSV tal como llega de Oracle) }
+
+  CuratedDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput: { Name: retailco_curated, Description: Capa curated (Parquet listo para consumo) }
+
+  # raw.ventas: CSV gzip, particionado por fecha de carga. Partition projection = sin crawlers ni MSCK REPAIR.
+  RawVentasTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref RawDatabase
+      TableInput:
+        Name: ventas
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: csv
+          skip.header.line.count: "1"
+          projection.enabled: "true"
+          projection.fecha_carga.type: date
+          projection.fecha_carga.format: yyyy-MM-dd
+          projection.fecha_carga.range: 2026-01-01,NOW
+        PartitionKeys:
+          - { Name: fecha_carga, Type: string }
+        StorageDescriptor:
+          Location: !Sub
+            - s3://${B}/raw/ventas/
+            - B: !ImportValue retailco-datalake-bucket
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe
+            Parameters: { field.delim: ",", serialization.format: "," }
+          Columns:
+            - { Name: venta_id, Type: bigint }
+            - { Name: fecha_venta, Type: date }
+            - { Name: tienda_id, Type: int }
+            - { Name: producto_id, Type: int }
+            - { Name: cliente_id, Type: bigint }
+            - { Name: cantidad, Type: int }
+            - { Name: precio_unit, Type: "decimal(10,2)" }
+            - { Name: descuento, Type: "decimal(4,2)" }
+            - { Name: monto_total, Type: "decimal(12,2)" }
+            - { Name: canal, Type: string }
+            - { Name: fecha_mod, Type: timestamp }
+
+  CuratedVentasTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref CuratedDatabase
+      TableInput:
+        Name: ventas
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.fecha.type: date
+          projection.fecha.format: yyyy-MM-dd
+          projection.fecha.range: 2026-01-01,NOW
+        PartitionKeys:
+          - { Name: fecha, Type: string }
+        StorageDescriptor:
+          Location: !Sub
+            - s3://${B}/curated/ventas/
+            - B: !ImportValue retailco-datalake-bucket
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - { Name: venta_id, Type: bigint }
+            - { Name: fecha_venta, Type: date }
+            - { Name: tienda_id, Type: int }
+            - { Name: producto_id, Type: int }
+            - { Name: cliente_id, Type: bigint }
+            - { Name: cantidad, Type: int }
+            - { Name: precio_unit, Type: "decimal(10,2)" }
+            - { Name: descuento, Type: "decimal(4,2)" }
+            - { Name: monto_total, Type: "decimal(12,2)" }
+            - { Name: canal, Type: string }
+            - { Name: fecha_mod, Type: timestamp }
+
+  CuratedResumenTable:
+    Type: AWS::Glue::Table
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseName: !Ref CuratedDatabase
+      TableInput:
+        Name: resumen_ventas_diario
+        TableType: EXTERNAL_TABLE
+        Parameters:
+          classification: parquet
+          projection.enabled: "true"
+          projection.fecha.type: date
+          projection.fecha.format: yyyy-MM-dd
+          projection.fecha.range: 2026-01-01,NOW
+        PartitionKeys:
+          - { Name: fecha, Type: string }
+        StorageDescriptor:
+          Location: !Sub
+            - s3://${B}/curated/resumen_ventas_diario/
+            - B: !ImportValue retailco-datalake-bucket
+          InputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe
+          Columns:
+            - { Name: tienda_id, Type: int }
+            - { Name: categoria, Type: string }
+            - { Name: unidades, Type: bigint }
+            - { Name: monto_total, Type: "decimal(14,2)" }
+            - { Name: tickets, Type: bigint }
+            - { Name: fecha_proceso, Type: timestamp }
+
+  # ---------- Athena ----------
+  AthenaWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: retailco
+      Description: Consultas del proyecto RetailCo (con tope de datos escaneados)
+      RecursiveDeleteOption: true
+      State: ENABLED
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: false
+        BytesScannedCutoffPerQuery: 1073741824   # 1 GB por consulta como máximo (protege el costo)
+        ResultConfiguration:
+          OutputLocation: !Sub
+            - s3://${B}/athena-results/
+            - B: !ImportValue retailco-datalake-bucket
+
+Outputs:
+  GlueJobName:
+    Value: !Ref VentasJob
+  AthenaWorkGroup:
+    Value: !Ref AthenaWorkGroup

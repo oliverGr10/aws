@@ -1,0 +1,194 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: RetailCo - malla de ventas en Step Functions (Lambdas, alertas SNS y programacion con EventBridge Scheduler)
+
+# Se despliega con 'aws cloudformation package' (sube el código de las Lambdas y el ASL a S3) + 'deploy'.
+
+Parameters:
+  EmailAlertas:
+    Type: String
+  GlueJobName:
+    Type: String
+    Default: retailco-ventas-raw-a-curated
+  EstadoProgramacion:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: Programación nocturna (2:00 a. m. Lima). Apagada por defecto para no gastar en Glue cada día.
+
+Resources:
+  # ---------- SNS: alertas por correo ----------
+  AlertasTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: retailco-alertas
+      DisplayName: RetailCo Alertas
+
+  AlertasEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertasTopic
+      Protocol: email
+      Endpoint: !Ref EmailAlertas   # AWS envía un correo de confirmación: hay que aceptarlo
+
+  # ---------- Lambdas ----------
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: retailco-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole   # logs en CloudWatch
+      Policies:
+        - PolicyName: datalake-lectura-y-athena
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub
+                  - arn:aws:s3:::${B}
+                  - B: !ImportValue retailco-datalake-bucket
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub
+                  - arn:aws:s3:::${B}/*
+                  - B: !ImportValue retailco-datalake-bucket
+              - Effect: Allow   # Athena guarda los resultados aquí
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub
+                  - arn:aws:s3:::${B}/athena-results/*
+                  - B: !ImportValue retailco-datalake-bucket
+              - Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults]
+                Resource: !Sub arn:aws:athena:${AWS::Region}:${AWS::AccountId}:workgroup/retailco
+              - Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetPartitions]
+                Resource:
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/retailco_curated
+                  - !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/retailco_curated/*
+
+  ValidaCargaFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: retailco-valida-carga
+      Runtime: python3.12
+      Handler: app.handler
+      Code: ../lambdas/valida_carga
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 30
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUCKET: !ImportValue retailco-datalake-bucket
+
+  CuadreFn:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: retailco-cuadre
+      Runtime: python3.12
+      Handler: app.handler
+      Code: ../lambdas/cuadre
+      Role: !GetAtt LambdaRole.Arn
+      Timeout: 120
+      MemorySize: 128
+      Environment:
+        Variables:
+          BUCKET: !ImportValue retailco-datalake-bucket
+          WORKGROUP: retailco
+
+  # Logs de las Lambdas: retención corta para no acumular costo
+  ValidaCargaLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/retailco-valida-carga, RetentionInDays: 7 }
+  CuadreLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/retailco-cuadre, RetentionInDays: 7 }
+
+  # ---------- Step Functions: la malla ----------
+  MallaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: retailco-malla-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: malla-ventas
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: [!GetAtt ValidaCargaFn.Arn, !GetAtt CuadreFn.Arn]
+              - Effect: Allow   # startJobRun.sync necesita consultar el estado del job
+                Action: [glue:StartJobRun, glue:GetJobRun, glue:GetJobRuns, glue:BatchStopJobRun]
+                Resource: !Sub arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/${GlueJobName}
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertasTopic
+
+  MallaVentas:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: retailco-malla-ventas
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt MallaRole.Arn
+      DefinitionS3Location: ../stepfunctions/malla_ventas.asl.json
+      DefinitionSubstitutions:
+        ValidaCargaArn: !GetAtt ValidaCargaFn.Arn
+        CuadreArn: !GetAtt CuadreFn.Arn
+        GlueJobName: !Ref GlueJobName
+        TopicArn: !Ref AlertasTopic
+
+  # ---------- EventBridge Scheduler: el "calendario" de Control-M ----------
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: retailco-scheduler-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: inicia-malla
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref MallaVentas
+
+  MallaNocturna:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: retailco-malla-ventas-nocturna
+      Description: Dispara la malla de ventas cada día a las 2:00 a. m. (hora de Lima)
+      ScheduleExpression: cron(0 2 * * ? *)
+      ScheduleExpressionTimezone: America/Lima
+      FlexibleTimeWindow: { Mode: "OFF" }
+      State: !Ref EstadoProgramacion
+      Target:
+        Arn: !Ref MallaVentas
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: "{}"
+
+Outputs:
+  MallaArn:
+    Value: !Ref MallaVentas
+  TopicArn:
+    Value: !Ref AlertasTopic

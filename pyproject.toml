@@ -1,0 +1,13 @@
+[project]
+name = "retailco-datalake"
+version = "0.1.0"
+description = "Proyecto de aprendizaje: migración del DWH on-premise (Oracle) de una cadena retail ficticia a un data lake en AWS"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "oracledb>=2.4",
+    "python-dotenv>=1.0",
+    "boto3[crt]>=1.35",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
